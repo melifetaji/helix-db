@@ -1,6 +1,8 @@
 use crate::{
     helix_engine::{
-        storage_core::HelixGraphStorage, types::GraphError, vector_core::vector::HVector,
+        storage_core::HelixGraphStorage,
+        types::GraphError,
+        vector_core::{vector::HVector, vector_core},
     },
     protocol::value::Value,
     utils::properties::ImmutablePropertiesMap,
@@ -36,7 +38,7 @@ pub fn migrate(storage: &mut HelixGraphStorage) -> Result<(), GraphError> {
     Ok(())
 }
 
-fn migrate_pre_metadata_to_native_vector_endianness(
+pub(crate) fn migrate_pre_metadata_to_native_vector_endianness(
     storage: &mut HelixGraphStorage,
 ) -> Result<StorageMetadata, GraphError> {
     // In PreMetadata, all vectors are stored as big endian.
@@ -63,7 +65,7 @@ fn migrate_pre_metadata_to_native_vector_endianness(
     Ok(metadata)
 }
 
-fn convert_vectors_to_native_endianness(
+pub(crate) fn convert_vectors_to_native_endianness(
     currently_stored_vector_endianness: VectorEndianness,
     storage: &mut HelixGraphStorage,
 ) -> Result<StorageMetadata, GraphError> {
@@ -82,7 +84,7 @@ fn convert_vectors_to_native_endianness(
     Ok(metadata)
 }
 
-fn convert_all_vectors(
+pub(crate) fn convert_all_vectors(
     source_endianness: VectorEndianness,
     storage: &mut HelixGraphStorage,
 ) -> Result<(), GraphError> {
@@ -129,6 +131,10 @@ fn convert_all_vectors(
         let mut cursor = storage.vectors.vectors_db.range_mut(&mut txn, &bounds)?;
 
         while let Some((key, value)) = cursor.next().transpose()? {
+            if key == vector_core::ENTRY_POINT_KEY {
+                continue;
+            }
+
             let value = convert_vector_endianness(value, source_endianness, &arena)?;
 
             let success = unsafe { cursor.put_current(key, value)? };
@@ -146,7 +152,7 @@ fn convert_all_vectors(
 
 /// Converts a single vector's endianness by reading f64 values in source endianness
 /// and writing them in native endianness. Uses arena for allocations.
-fn convert_vector_endianness<'arena>(
+pub(crate) fn convert_vector_endianness<'arena>(
     bytes: &[u8],
     source_endianness: VectorEndianness,
     arena: &'arena bumpalo::Bump,
@@ -201,13 +207,14 @@ fn convert_vector_endianness<'arena>(
     Ok(result_bytes)
 }
 
-fn convert_all_vector_properties(storage: &mut HelixGraphStorage) -> Result<(), GraphError> {
+pub(crate) fn convert_all_vector_properties(
+    storage: &mut HelixGraphStorage,
+) -> Result<(), GraphError> {
     const BATCH_SIZE: usize = 1024;
 
     let batch_bounds = {
         let txn = storage.graph_env.read_txn()?;
-        let len = storage.vectors.vector_properties_db.len(&txn)? as usize;
-        let mut keys = Vec::with_capacity(len);
+        let mut keys = vec![];
 
         for (i, kv) in storage
             .vectors
@@ -223,7 +230,7 @@ fn convert_all_vector_properties(storage: &mut HelixGraphStorage) -> Result<(), 
             }
         }
 
-        let mut ranges = Vec::with_capacity(len / BATCH_SIZE);
+        let mut ranges = vec![];
         for (start, end) in keys.iter().copied().tuple_windows() {
             ranges.push((Bound::Included(start), Bound::Excluded(end)));
         }
@@ -261,7 +268,7 @@ fn convert_all_vector_properties(storage: &mut HelixGraphStorage) -> Result<(), 
     Ok(())
 }
 
-fn convert_old_vector_properties_to_new_format<'arena, 'txn>(
+pub(crate) fn convert_old_vector_properties_to_new_format<'arena, 'txn>(
     property_bytes: &'txn [u8],
     arena: &'arena bumpalo::Bump,
 ) -> Result<Vec<u8>, GraphError> {
@@ -274,15 +281,13 @@ fn convert_old_vector_properties_to_new_format<'arena, 'txn>(
         .remove("is_deleted")
         .expect("all old vectors should have deleted");
 
-    let new_properties = ImmutablePropertiesMap::new_from_try(
+    let new_properties = ImmutablePropertiesMap::new(
         old_properties.len(),
-        old_properties
-            .iter()
-            .map(|(k, v)| Ok::<_, GraphError>((k.as_str(), v.clone()))),
+        old_properties.iter().map(|(k, v)| (k.as_str(), v.clone())),
         arena,
-    )?;
+    );
 
-    let new_vector: HVector = HVector {
+    let new_vector = HVector {
         id: 0u128,
         label: &label.inner_stringify(),
         version: 0,
